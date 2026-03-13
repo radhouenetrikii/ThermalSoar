@@ -1,0 +1,270 @@
+================================================================================
+AUTOSOARING V2 - ALL MODIFIED AND ADDED FILES (COMPLETE LIST)
+================================================================================
+Includes all changes from this discussion and previously accepted modifications.
+Project: PX4 Fixed-Wing Autosoaring with Allen Model in Gazebo
+================================================================================
+
+================================================================================
+PART A: ADDED FILES (NEW FILES)
+================================================================================
+
+--- A.1 msg/AutosoaringControl.msg ---
+uint64 timestamp          # time since system start (microseconds)
+
+bool glide_mode_enabled       # True: throttle=0, follow mission waypoints (glide)
+bool thermal_mode_enabled     # True: throttle=0, loiter at thermal center or current position
+
+float32 loiter_radius_m       # Loiter radius [m]; 0 = use NAV_LOITER_RAD default
+float32 loiter_lat            # Thermal center latitude [deg]; 0 = use current position
+float32 loiter_lon            # Thermal center longitude [deg]; 0 = use current position
+
+
+--- A.2 Tools/simulation/gz/GZ_Msgs/gz/msgs/thermal.proto ---
+syntax = "proto3";
+package gz.msgs;
+message Thermal {
+  int64 id = 1 ;
+  float x = 2;         
+  float y = 3;         
+  float zi = 4;  
+  float wi = 5;  
+  float lifetime = 6; 
+  float birth_time = 7;
+}
+message ThermalGroup {
+  repeated Thermal thermals = 1;  // A group of thermals
+}
+
+
+================================================================================
+PART B: MODIFIED FILES - PX4 FIRMWARE
+================================================================================
+
+--- B.1 src/modules/fw_pos_control/FixedwingPositionControl.hpp ---
+
+ADDED (subscription and members):
+  uORB::Subscription _autosoaring_control_sub{ORB_ID(autosoaring_control)};
+  autosoaring_control_s _autosoaring_control{};
+  hrt_abstime _autosoaring_last_recv_us{0};
+  ...
+  hrt_abstime _soaring_mode_cmd_last_us{0};
+  double _soaring_last_lat{NAN};
+  double _soaring_last_lon{NAN};
+
+
+--- B.2 src/modules/fw_pos_control/FixedwingPositionControl.cpp ---
+
+Key modified sections:
+- Lines ~947-948: Read mode flags from uORB
+  const bool mission_manual_throttle = _autosoaring_control.glide_mode_enabled;
+  const bool freeclimb_mode = _autosoaring_control.thermal_mode_enabled;
+
+- Lines ~992-1115: Full soaring mode logic (glide → mission, thermal → loiter/DO_REPOSITION,
+  center update with _soaring_last_lat/lon, debounce 1_s, param2=0/1 for DO_REPOSITION)
+
+
+--- B.3 src/modules/commander/Commander.cpp ---
+
+Lines ~852-880: DO_REPOSITION handler - accept param2=0 for position-only update
+  const bool mode_switch_requested = (change_mode_flags & 1) != 0;
+  ...
+  } else {
+    // param2=0: position-only update (e.g. thermal center), no mode switch; navigator handles it
+    cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED;
+  }
+
+
+--- B.4 src/modules/navigator/navigator_main.cpp ---
+
+Lines ~325-346: Inside DO_REPOSITION position-change branch, ADDED:
+  // param3 = orbit/loiter radius (meters)
+  if (PX4_ISFINITE(cmd.param3) && cmd.param3 > FLT_EPSILON) {
+    rep->current.loiter_radius = fabsf(cmd.param3);
+  } else if (PX4_ISFINITE(curr->current.loiter_radius) && curr->current.loiter_radius > FLT_EPSILON) {
+    rep->current.loiter_radius = curr->current.loiter_radius;
+  } else {
+    rep->current.loiter_radius = get_loiter_radius();
+  }
+
+
+--- B.5 msg/CMakeLists.txt ---
+
+Line ~42: Add to msg_files list:
+  AutosoaringControl.msg
+
+
+--- B.6 src/modules/uxrce_dds_client/dds_topics.yaml ---
+
+Lines 78-80: Add to subscriptions:
+  - topic: /fmu/in/autosoaring_control
+    type: px4_msgs::msg::AutosoaringControl
+
+
+--- B.7 src/modules/fw_pos_control/fw_path_navigation_params.c ---
+
+Lines 683-770: ADDED SOARING MODE PARAMETERS section:
+  PARAM_DEFINE_INT32(FW_GLIDE_EN, 0);
+  PARAM_DEFINE_FLOAT(FW_GLIDE_ALT_MIN, 100.0f);
+  PARAM_DEFINE_FLOAT(FW_GLIDE_EN_MIN, 100.0f);
+  PARAM_DEFINE_FLOAT(FW_GLIDE_SPD_RAT, 0.8f);
+  PARAM_DEFINE_FLOAT(FW_GLIDE_P_GAIN, 0.1f);
+  PARAM_DEFINE_FLOAT(FW_GLIDE_ALT_W, 0.0f);
+  PARAM_DEFINE_INT32(FW_FREE_GLIDE, 0);
+
+
+--- B.8 src/lib/tecs/TECS.hpp ---
+
+ADDED:
+  float gliding_airspeed_setpoint{15.0f};
+  bool gliding_mode_enabled{false};
+  void set_gliding_mode_enabled(bool enabled);
+  bool get_gliding_mode_enabled() const;
+  void set_gliding_airspeed_setpoint(float airspeed);
+
+
+--- B.9 src/lib/tecs/TECS.cpp ---
+
+ADDED/MODIFIED:
+  - Energy rate limits: "Use original energy rate limits for all modes - enables natural thermal soaring"
+  - Airspeed control: "Use original airspeed control logic for all modes - enables natural thermal soaring"
+  - _updateSpeedAltitudeWeights: if (flag.gliding_mode_enabled) { spe_weighting=0, ske_weighting=2 }
+  - Pitch control: gliding mode uses normal TECS with modified weights
+  - Throttle: if (flag.gliding_mode_enabled) return param.throttle_min;
+  - Throttle integrator: unwind when gliding
+  - Airspeed setpoint: if gliding_mode_enabled return gliding_airspeed_setpoint
+  - Altitude rate: clip to prevent climbs when gliding
+  - Fast descend: disable when gliding
+
+
+================================================================================
+PART C: MODIFIED FILES - GAZEBO (GZ) - ALLEN MODEL
+================================================================================
+
+--- C.1 Tools/simulation/gz/GZ_Plugins/liftdrag_advanced/main.cc ---
+
+ADDED:
+- #include "gz/msgs/thermal.pb.h"
+- Subscribe to /world/default/thermal_updrafts (ThermalGroup)
+- OnThermalGroup() callback
+- ComputeLeaningCenter() - Bencatel-leaned thermal center
+- ComputeThermalW() - Allen model (Eq. 11-16, Table 3):
+  - wz(h), r2(zi), r1/r2, wBar, wPeak, bell-shaped profile (k1-k4)
+- In Update(): iterate thermals, compute w, add to windVec.Z(), apply to air_velocity
+
+--- C.2 Tools/simulation/gz/GZ_Plugins/liftdrag/main.cc ---
+
+Same Allen model integration as liftdrag_advanced.
+
+--- C.3 Tools/simulation/gz/GZ_Msgs/CMakeLists.txt ---
+
+(If modified to include thermal.proto - check project)
+
+--- C.4 Tools/simulation/gz/GZ_Plugins/liftdrag_advanced/CMakeLists.txt ---
+--- C.5 Tools/simulation/gz/GZ_Plugins/liftdrag/CMakeLists.txt ---
+
+(Link thermal messages - check project)
+
+
+================================================================================
+PART D: MODIFIED/ADDED FILES - ROS2 AUTOSOARING APP
+================================================================================
+
+--- D.1 autosoaring_app/src/autosoaring_pkg/autosoaring_pkg/thermal_detection_node.py ---
+
+Full node (~1345 lines). Key:
+- publish_soaring_cmd(glide, thermal, loiter_radius, loiter_lat, loiter_lon)
+- soaring_pub = create_publisher(AutosoaringControl, '/fmu/in/autosoaring_control', 10)
+- Watchdog: create_timer(0.5, _soaring_watchdog)  # 2 Hz
+- start_thermal_exploitation, stop_thermal_exploitation, monitor_thermal_exploitation
+- add_centering_sample, analyze_circle_and_center, start_new_centering_circle
+- Centering: 270° circle, 10 samples, velocity-based climb rate, search mode when all negative
+
+
+--- D.2 autosoaring_app/start_autosoaring.sh ---
+
+Full script (~194 lines). Startup sequence:
+- Check PX4 on UDP 14540, DDS agent
+- thermal_mapping_node, thermal_generator_node, thermal_detection_node, battery_manager_node
+- Cleanup on SIGINT
+
+--- D.3 autosoaring_app/src/autosoaring_pkg/autosoaring_pkg/thermal_generator_node.py ---
+
+Publishes thermals to Gazebo (used by start_autosoaring.sh)
+
+--- D.4 autosoaring_app/src/autosoaring_pkg/autosoaring_pkg/thermal_mapping_node.py ---
+
+Receives thermal data, plots (used by start_autosoaring.sh)
+
+--- D.5 autosoaring_app/src/autosoaring_pkg/autosoaring_pkg/battery_manager_node.py ---
+
+Battery manager (used by start_autosoaring.sh)
+
+--- D.6 autosoaring_app/test_autosoaring.py ---
+
+Quick terminal tester for AutosoaringControl (+78 lines). Usage: python3 test_autosoaring.py [mode]
+Modes: off, thermal, glide. Publishes to /fmu/in/autosoaring_control at 2 Hz.
+
+--- D.7 autosoaring_app/src/autosoaring_pkg/autosoaring_pkg/glide_only_test.py ---
+
+Minimal glide-only test (+179 lines). No thermal detection. Arms, uploads mission, enables glide
+at MIN_AIRBORNE_ALT, publishes AutosoaringControl at 2 Hz, lands if below LAND_ALT.
+
+--- D.8 autosoaring_app/package.xml ---
+
+Package metadata (+20 lines). Dependencies: rclpy, std_msgs, sensor_msgs, geometry_msgs, nav_msgs.
+Adds px4_msgs for AutosoaringControl.
+
+--- D.9 autosoaring_app CMakeLists.txt (workspace or package) ---
+
+Build configuration (+13, +1). Adds px4_msgs, autosoaring_pkg, entry points.
+
+--- D.10 gz_env.sh ---
+
+Gazebo environment setup script (+3 lines). Used for GZ simulation (Allen model in LiftDrag).
+
+
+================================================================================
+PART E: COMPLETE FILE LIST WITH LINE CHANGES (ALL CHANGED)
+================================================================================
+
+From version control / diff summary:
+
+PX4-Autopilot-FV_test:
+  src/modules/fw_pos_control/FixedwingPositionControl.cpp     +156 -232  MODIFIED
+  src/modules/fw_pos_control/FixedwingPositionControl.hpp     +13  -11   MODIFIED
+  src/modules/fw_pos_control/fw_path_navigation_params.c      -30        MODIFIED
+  src/modules/commander/Commander.cpp                          +7   -3   MODIFIED
+  src/modules/navigator/navigator_main.cpp                     +11       MODIFIED
+  src/modules/uxrce_dds_client/dds_topics.yaml                +3        MODIFIED
+  src/lib/tecs/TECS.cpp                                        MODIFIED
+  src/lib/tecs/TECS.hpp                                        MODIFIED
+  msg/AutosoaringControl.msg                                   +9        ADDED
+  msg/CMakeLists.txt                                           +1       MODIFIED
+  Tools/simulation/gz/GZ_Plugins/liftdrag_advanced/main.cc     MODIFIED
+  Tools/simulation/gz/GZ_Plugins/liftdrag/main.cc               MODIFIED
+  Tools/simulation/gz/GZ_Msgs/gz/msgs/thermal.proto             ADDED
+  gz_env.sh                                                    +3       MODIFIED (Gazebo env script)
+
+autosoaring_app:
+  src/autosoaring_pkg/autosoaring_pkg/thermal_detection_node.py  +129 -140  MODIFIED
+  src/autosoaring_pkg/autosoaring_pkg/glide_only_test.py         +179       ADDED
+  src/autosoaring_pkg/autosoaring_pkg/thermal_generator_node.py   (used)
+  src/autosoaring_pkg/autosoaring_pkg/thermal_mapping_node.py     (used)
+  src/autosoaring_pkg/autosoaring_pkg/battery_manager_node.py     (used)
+  test_autosoaring.py                                            +78       ADDED
+  start_autosoaring.sh                                           +28       MODIFIED
+  package.xml                                                    +20       MODIFIED
+  CMakeLists.txt                                                 +13, +1   MODIFIED (build config)
+
+
+================================================================================
+PART F: REFERENCE
+================================================================================
+
+Allen, M. J., "Updraft Model for Development of Autonomous Soaring Uninhabited
+Air Vehicles," AIAA 2005, NASA Dryden Flight Research Center.
+
+================================================================================
+END OF DOCUMENT
+================================================================================

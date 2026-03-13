@@ -1,0 +1,12 @@
+syntax = "proto3";
+package gz.msgs;
+message Double {
+  // IMPORTANT:
+  // Match the official Gazebo message definition (gz-msgs):
+  //   field 1 = header (gz.msgs.Header)
+  //   field 2 = data (double)
+  //
+  // We don't need to define the header to read the data, but we MUST keep the
+  // field number for `data` as 2 so decoding works.
+  double data = 2;
+}
